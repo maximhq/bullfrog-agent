@@ -14,10 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/events"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
 // ContainerInfo holds container identification data
@@ -157,7 +154,7 @@ func NewDockerProvider() (*DockerProvider, error) {
 		return nil, fmt.Errorf("Docker socket not found: %w", err)
 	}
 
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Docker client: %w", err)
 	}
@@ -166,7 +163,7 @@ func NewDockerProvider() (*DockerProvider, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	_, err = cli.Ping(ctx)
+	_, err = cli.Ping(ctx, client.PingOptions{})
 	if err != nil {
 		cli.Close()
 		return nil, fmt.Errorf("failed to ping Docker daemon: %w", err)
@@ -211,15 +208,14 @@ func (d *DockerProvider) monitorDockerEvents(ctx context.Context) {
 	defer close(d.eventStopped)
 
 	// Filter for container die, stop, and kill events
-	eventFilters := filters.NewArgs()
+	eventFilters := client.Filters{}
 	eventFilters.Add("type", "container")
-	eventFilters.Add("event", "die")
-	eventFilters.Add("event", "stop")
-	eventFilters.Add("event", "kill")
+	eventFilters.Add("event", "die", "stop", "kill")
 
-	eventChan, errChan := d.client.Events(ctx, events.ListOptions{
+	eventStream := d.client.Events(ctx, client.EventsListOptions{
 		Filters: eventFilters,
 	})
+	eventChan, errChan := eventStream.Messages, eventStream.Err
 
 	log.Printf("Docker event monitoring started")
 
@@ -237,9 +233,10 @@ func (d *DockerProvider) monitorDockerEvents(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				eventChan, errChan = d.client.Events(ctx, events.ListOptions{
+				eventStream = d.client.Events(ctx, client.EventsListOptions{
 					Filters: eventFilters,
 				})
+				eventChan, errChan = eventStream.Messages, eventStream.Err
 			}
 
 		case event := <-eventChan:
@@ -275,7 +272,7 @@ func (d *DockerProvider) FindContainerByIP(ipStr string) (*ContainerInfo, error)
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		containers, err := d.client.ContainerList(ctx, container.ListOptions{})
+		listResult, err := d.client.ContainerList(ctx, client.ContainerListOptions{})
 		cancel()
 
 		if err != nil {
@@ -283,24 +280,25 @@ func (d *DockerProvider) FindContainerByIP(ipStr string) (*ContainerInfo, error)
 			continue
 		}
 
-		for _, c := range containers {
+		for _, c := range listResult.Items {
 			// Inspect container to get network settings
 			inspectCtx, inspectCancel := context.WithTimeout(context.Background(), 1*time.Second)
-			inspect, err := d.client.ContainerInspect(inspectCtx, c.ID)
+			inspectResult, err := d.client.ContainerInspect(inspectCtx, c.ID, client.ContainerInspectOptions{})
 			inspectCancel()
 
 			if err != nil {
 				continue
 			}
+			inspect := inspectResult.Container
 
 			// Skip containers that aren't running yet
-			if inspect.State == nil || !inspect.State.Running {
+			if inspect.State == nil || !inspect.State.Running || inspect.NetworkSettings == nil {
 				continue
 			}
 
 			// Check all networks the container is connected to
 			for _, network := range inspect.NetworkSettings.Networks {
-				if network.IPAddress == ipStr {
+				if network.IPAddress.IsValid() && network.IPAddress.String() == ipStr {
 					containerInfo := &ContainerInfo{
 						ID:      c.ID[:12], // Short ID
 						Name:    strings.TrimPrefix(c.Names[0], "/"),
